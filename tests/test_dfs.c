@@ -169,3 +169,109 @@ void test_dfs_directory(TestContext *ctx) {
 	ASSERT_EQUAL_SIGNED(files[6].type, DT_REG, "file3.txt should be a regular file");
 
 }
+void test_dfs_hotload(TestContext *ctx) {
+	// Redirect an empty file in a subdirectory to the contents of random.dat,
+	// as if UNFLoader had uploaded a new version of it.
+	const char *target = "test_dir/subdir/file2.txt";
+	pi_addr_t orig_addr = dfs_rom_addr(target);
+	int orig_size = dfs_rom_size(target);
+	ASSERT(orig_addr != 0, "file2.txt not found");
+	ASSERT_EQUAL_SIGNED(orig_size, 0, "file2.txt should be empty");
+
+	pi_addr_t new_addr = dfs_rom_addr("random.dat");
+	int new_size = dfs_rom_size("random.dat");
+	ASSERT(new_addr != 0, "random.dat not found");
+
+	uint8_t expected[64] __attribute__((aligned(16)));
+	data_cache_hit_writeback_invalidate(expected, sizeof(expected));
+	dma_read(expected, new_addr, sizeof(expected));
+
+	dfs_hotload_clear_changed();
+	DEFER({
+		// Restore the original location for the other tests
+		dfs_hotload_update(target, orig_addr, orig_size);
+		dfs_hotload_clear_changed();
+	});
+
+	ASSERT_EQUAL_SIGNED(dfs_hotload_num_changed(), 0, "changed list should be empty");
+	int ret = dfs_hotload_update(target, new_addr, new_size);
+	ASSERT_EQUAL_SIGNED(ret, DFS_ESUCCESS, "dfs_hotload_update failed");
+
+	// Changed list
+	ASSERT_EQUAL_SIGNED(dfs_hotload_num_changed(), 1, "file should be in the changed list");
+	ASSERT_EQUAL_STR(dfs_hotload_get_changed(0), "rom:/test_dir/subdir/file2.txt", "wrong changed path");
+	ASSERT(dfs_hotload_get_changed(1) == NULL, "out of range index should return NULL");
+	ASSERT(dfs_hotload_is_changed("rom:/test_dir/subdir/file2.txt"), "is_changed with rom:/ prefix");
+	ASSERT(dfs_hotload_is_changed("/test_dir/subdir/file2.txt"), "is_changed with leading slash");
+	ASSERT(dfs_hotload_is_changed("test_dir/subdir/file2.txt"), "is_changed without prefix");
+	ASSERT(!dfs_hotload_is_changed("rom:/test_dir/file1.txt"), "file1.txt was not changed");
+
+	// Changing the same file again doesn't duplicate it
+	ret = dfs_hotload_update("rom:/test_dir/subdir/file2.txt", new_addr, new_size);
+	ASSERT_EQUAL_SIGNED(ret, DFS_ESUCCESS, "second dfs_hotload_update failed");
+	ASSERT_EQUAL_SIGNED(dfs_hotload_num_changed(), 1, "file should be in the changed list only once");
+
+	// Fast path (hash lookup)
+	ASSERT_EQUAL_HEX(dfs_rom_addr(target), new_addr, "dfs_rom_addr (hash) not redirected");
+	ASSERT_EQUAL_SIGNED(dfs_rom_size(target), new_size, "dfs_rom_size (hash) not redirected");
+
+	// newlib: fopen/fread/fstat (hash) and stat (directory walk)
+	{
+		FILE *f = fopen("rom:/test_dir/subdir/file2.txt", "rb");
+		ASSERT(f, "fopen failed");
+		DEFER(fclose(f));
+		uint8_t buf[64];
+		ASSERT_EQUAL_SIGNED(fread(buf, 1, sizeof(buf), f), sizeof(buf), "fread returned wrong size");
+		ASSERT_EQUAL_MEM(buf, expected, sizeof(buf), "fread returned old contents");
+		struct stat st;
+		ASSERT_EQUAL_SIGNED(fstat(fileno(f), &st), 0, "fstat failed");
+		ASSERT_EQUAL_SIGNED(st.st_size, new_size, "fstat reports old size");
+	}
+	{
+		struct stat st;
+		ASSERT_EQUAL_SIGNED(stat("rom:/test_dir/subdir/file2.txt", &st), 0, "stat failed");
+		ASSERT_EQUAL_SIGNED(st.st_size, new_size, "stat reports old size");
+	}
+
+	// Slow path: ".." in the path disables the hash lookup
+	const char *dotdot = "test_dir/subdir/../subdir/file2.txt";
+	ASSERT_EQUAL_HEX(dfs_rom_addr(dotdot), new_addr, "dfs_rom_addr (walk) not redirected");
+	ASSERT_EQUAL_SIGNED(dfs_rom_size(dotdot), new_size, "dfs_rom_size (walk) not redirected");
+	{
+		int fh = dfs_open(dotdot);
+		ASSERT(fh >= 0, "dfs_open (walk) failed");
+		DEFER(dfs_close(fh));
+		ASSERT_EQUAL_SIGNED(dfs_size(fh), new_size, "dfs_open (walk) reports old size");
+		uint8_t buf[64] __attribute__((aligned(16)));
+		dfs_read(buf, 1, sizeof(buf), fh);
+		ASSERT_EQUAL_MEM(buf, expected, sizeof(buf), "dfs_read (walk) returned old contents");
+	}
+
+	// Slow path: relative path after dfs_chdir
+	#pragma GCC diagnostic push
+	#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+	ASSERT_EQUAL_SIGNED(dfs_chdir("/test_dir/subdir"), DFS_ESUCCESS, "dfs_chdir failed");
+	pi_addr_t chdir_addr = dfs_rom_addr("file2.txt");
+	int chdir_size = dfs_rom_size("file2.txt");
+	dfs_chdir("/");
+	#pragma GCC diagnostic pop
+	ASSERT_EQUAL_HEX(chdir_addr, new_addr, "dfs_rom_addr after chdir not redirected");
+	ASSERT_EQUAL_SIGNED(chdir_size, new_size, "dfs_rom_size after chdir not redirected");
+
+	// Other files are unaffected
+	ASSERT_EQUAL_SIGNED(dfs_rom_size("test_dir/file1.txt"), 0, "file1.txt should be unaffected");
+
+	// Unknown files are rejected and don't change anything
+	ret = dfs_hotload_update("test_dir/does_not_exist.txt", new_addr, new_size);
+	ASSERT_EQUAL_SIGNED(ret, DFS_ENOFILE, "unknown file should return DFS_ENOFILE");
+	ASSERT_EQUAL_SIGNED(dfs_hotload_num_changed(), 1, "unknown file should not be in the changed list");
+	ret = dfs_hotload_update("test_dir/subdir", new_addr, new_size);
+	ASSERT_EQUAL_SIGNED(ret, DFS_ENOFILE, "directories cannot be hotloaded");
+
+	// Clearing
+	dfs_hotload_clear_changed();
+	ASSERT_EQUAL_SIGNED(dfs_hotload_num_changed(), 0, "changed list should be empty after clear");
+	ASSERT(!dfs_hotload_is_changed(target), "file should not be changed after clear");
+	// The redirection stays after clearing the list
+	ASSERT_EQUAL_SIGNED(dfs_rom_size(target), new_size, "redirect should persist after clear");
+}

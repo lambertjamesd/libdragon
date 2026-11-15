@@ -26,6 +26,7 @@
     #define DATATYPE_SCREENSHOT  0x04
     #define DATATYPE_HEARTBEAT   0x05
     #define DATATYPE_RDBPACKET   0x06
+    #define DATATYPE_HOTLOAD     0x09
     
     
     /*********************************

@@ -17,6 +17,7 @@
 #include "n64sys.h"
 #include "dma.h"
 #include "debug.h"
+#include "interrupt.h"
 #include "system.h"
 #include "dfs_internal.h"
 #include "rompak_internal.h"
@@ -64,6 +65,23 @@ static pi_addr_t next_entry = 0;
 #define OPENFILE_TO_HANDLE(file)        ((int)PhysicalAddr(file))
 /** @brief Convert a handle to an open file pointer */
 #define HANDLE_TO_OPENFILE(handle)      ((dfs_open_file_t*)((uint32_t)(handle) | 0x80000000))
+
+/** @brief A file whose location was changed at runtime by #dfs_hotload_update */
+typedef struct {
+    pi_addr_t dirent;       ///< PI address of the file's directory entry in the DFS image
+    pi_addr_t romaddr;      ///< PI address of the new file contents
+    uint32_t size;          ///< Size of the new file contents
+} dfs_override_t;
+
+/** @brief Location overrides used by the directory walking (slow) path. Empty until the first hotload. */
+static dfs_override_t *overrides = NULL;
+/** @brief Number of entries in #overrides */
+static int num_overrides = 0;
+
+/** @brief Files changed by #dfs_hotload_update since the last #dfs_hotload_clear_changed ("rom:/" prefixed) */
+static char **changed_files = NULL;
+/** @brief Number of entries in #changed_files */
+static int num_changed_files = 0;
 
 /**
  * @brief Read a sector from cartspace
@@ -152,6 +170,29 @@ static inline pi_addr_t get_next_entry(directory_entry_t *dirent)
 static inline pi_addr_t get_start_location(directory_entry_t *dirent)
 {
     return (dirent->file_pointer ? (dirent->file_pointer + base_ptr) : 0);
+}
+
+/**
+ * @brief Apply a hotload override (if any) to a file location read from a directory entry
+ *
+ * @param[in]     dirent
+ *                PI address of the file's directory entry
+ * @param[in,out] start
+ *                Start of the file in ROM (can be NULL)
+ * @param[in,out] size
+ *                Size of the file (can be NULL)
+ */
+static void apply_override(pi_addr_t dirent, pi_addr_t *start, uint32_t *size)
+{
+    for(int i=0; i<num_overrides; i++)
+    {
+        if(overrides[i].dirent == dirent)
+        {
+            if(start) *start = overrides[i].romaddr;
+            if(size) *size = overrides[i].size;
+            return;
+        }
+    }
 }
 
 /**
@@ -797,6 +838,7 @@ int dfs_open(const char *path)
         file->size = get_size(t_node);
         file->loc = 0;
         file->cart_start_loc = get_start_location(t_node);
+        apply_override(dirent, &file->cart_start_loc, &file->size);
     }
     return OPENFILE_TO_HANDLE(file);
 }
@@ -1019,7 +1061,9 @@ pi_addr_t dfs_rom_addr(const char *path)
         grab_sector(dirent, t_node);
 
         /* Return the starting location in ROM */
-        return get_start_location(t_node);
+        pi_addr_t start = get_start_location(t_node);
+        apply_override(dirent, &start, NULL);
+        return start;
     }
 }
 
@@ -1057,8 +1101,10 @@ int dfs_rom_size(const char *path)
         directory_entry_t *t_node = alloca(MAX_DIRENT_SIZE);
         grab_sector(dirent, t_node);
 
-        /* Return the starting location in ROM */
-        return (int)(get_size(t_node));
+        /* Return the size of the file */
+        uint32_t size = get_size(t_node);
+        apply_override(dirent, NULL, &size);
+        return (int)size;
     }
 }
 
@@ -1181,8 +1227,10 @@ static int __stat( char *name, struct stat *st )
     /* Populate the structure with the proper values */
     uint32_t flags = get_flags(t_node);
     if (FILETYPE(flags) == FLAGS_FILE) {
+        uint32_t size = get_size(t_node);
+        apply_override(dirent, NULL, &size);
         st->st_mode = S_IFREG;
-        st->st_size = (int)(get_size(t_node));
+        st->st_size = (int)size;
     } else {
         st->st_mode = S_IFDIR;
         st->st_size = 0;
@@ -1406,6 +1454,155 @@ int dfs_init(pi_addr_t base_fs_loc)
     attach_filesystem( "rom:/", &dragon_fs );
 
     return DFS_ESUCCESS;
+}
+
+/**
+ * @brief Strip an optional "rom:/" prefix and leading slashes from a path
+ */
+static const char *hotload_normalize_path(const char *path)
+{
+    if(strncmp(path, "rom:/", 5) == 0)
+        path += 5;
+    while(path[0] == '/')
+        path++;
+    return path;
+}
+
+/**
+ * @brief Find a file in the changed list
+ *
+ * @param[in] path  Normalized path (no "rom:/" prefix, no leading slash)
+ * @return Index in #changed_files, or -1 if not found
+ */
+static int hotload_find_changed(const char *path)
+{
+    for(int i=0; i<num_changed_files; i++)
+    {
+        /* Entries are stored with the "rom:/" prefix */
+        if(strcmp(changed_files[i] + 5, path) == 0)
+            return i;
+    }
+    return -1;
+}
+
+int dfs_hotload_update(const char *path, pi_addr_t romaddr, uint32_t size)
+{
+    if(!path)
+        return DFS_EBADINPUT;
+    if(base_ptr == 0)
+        return DFS_EBADFS;
+
+    path = hotload_normalize_path(path);
+    if(path[0] == 0)
+        return DFS_EBADINPUT;
+
+    /* Fast path: entry in the hash lookup table (kept in RAM) */
+    dfs_lookup_file_t *entry = lookup_file(path);
+
+    /* Slow path: directory entry in ROM. Use an absolute path so that the
+     * result doesn't depend on the current directory set via dfs_chdir.
+     * WALK_OPEN restores the directory stack afterwards. */
+    int path_len = strlen(path);
+    char *abs_path = alloca(path_len + 2);
+    abs_path[0] = '/';
+    memcpy(abs_path + 1, path, path_len + 1);
+    pi_addr_t dirent = 0;
+    if(recurse_path(abs_path, WALK_OPEN, &dirent, TYPE_FILE) != DFS_ESUCCESS)
+        dirent = 0;
+
+    if(!entry && !dirent)
+    {
+        debugf("hotload: '%s' is not in the DFS image, ignored\n", path);
+        return DFS_ENOFILE;
+    }
+
+    /* Find or allocate the slow path override before touching any shared state */
+    int ov = -1;
+    if(dirent)
+    {
+        for(int i=0; i<num_overrides; i++)
+        {
+            if(overrides[i].dirent == dirent)
+            {
+                ov = i;
+                break;
+            }
+        }
+        if(ov < 0)
+        {
+            dfs_override_t *new_overrides = realloc(overrides, (num_overrides + 1) * sizeof(dfs_override_t));
+            if(!new_overrides)
+                return DFS_ENOMEM;
+            overrides = new_overrides;
+            ov = num_overrides;
+            overrides[ov].dirent = dirent;
+            overrides[ov].romaddr = 0;
+            overrides[ov].size = 0;
+        }
+    }
+
+    /* Make sure the change is recorded before applying it, so that the
+     * only failure (out of memory) leaves everything untouched */
+    if(hotload_find_changed(path) < 0)
+    {
+        char **new_changed = realloc(changed_files, (num_changed_files + 1) * sizeof(char*));
+        if(!new_changed)
+            return DFS_ENOMEM;
+        changed_files = new_changed;
+        char *name = malloc(path_len + 6);
+        if(!name)
+            return DFS_ENOMEM;
+        memcpy(name, "rom:/", 5);
+        memcpy(name + 5, path, path_len + 1);
+        changed_files[num_changed_files++] = name;
+    }
+
+    /* Update offset and size together, so that another thread opening the
+     * file never sees the new offset with the old size (or vice versa) */
+    disable_interrupts();
+    if(entry)
+    {
+        entry->data_ofs = romaddr - base_ptr;
+        entry->data_len = size;
+    }
+    if(dirent)
+    {
+        overrides[ov].romaddr = romaddr;
+        overrides[ov].size = size;
+        if(ov == num_overrides)
+            num_overrides++;
+    }
+    enable_interrupts();
+
+    return DFS_ESUCCESS;
+}
+
+int dfs_hotload_num_changed(void)
+{
+    return num_changed_files;
+}
+
+const char *dfs_hotload_get_changed(int index)
+{
+    if(index < 0 || index >= num_changed_files)
+        return NULL;
+    return changed_files[index];
+}
+
+bool dfs_hotload_is_changed(const char *path)
+{
+    if(!path)
+        return false;
+    return hotload_find_changed(hotload_normalize_path(path)) >= 0;
+}
+
+void dfs_hotload_clear_changed(void)
+{
+    for(int i=0; i<num_changed_files; i++)
+        free(changed_files[i]);
+    free(changed_files);
+    changed_files = NULL;
+    num_changed_files = 0;
 }
 
 const char *dfs_strerror(int error)

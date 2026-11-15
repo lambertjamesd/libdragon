@@ -13,6 +13,7 @@ EXAMPLES += fontdemo
 EXAMPLES += fontgallery
 EXAMPLES += gldemo
 EXAMPLES += helloworld
+EXAMPLES += hotload
 EXAMPLES += joypadtest
 EXAMPLES += loadspritefromsd
 EXAMPLES += lossysprite

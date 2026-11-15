@@ -1,0 +1,3 @@
+Edit assets/message.txt or assets/n64brew.png,
+then run "make assets". The change shows up
+here without restarting the game.

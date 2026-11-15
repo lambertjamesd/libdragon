@@ -47,6 +47,7 @@
  * @{
  */
 
+#include <stdbool.h>
 #include "n64types.h"
 
 #ifdef N64
@@ -310,6 +311,129 @@ int dfs_rom_size(const char *path);
  * @brief Convert DFS error code into an error string
  */
 const char *dfs_strerror(int error);
+
+/**
+ * @name DFS hot reload
+ *
+ * Replace files in the DFS image while the game is running, without
+ * rebuilding or re-uploading the ROM.
+ *
+ * UNFLoader (started with `-dfs <folder>`, SC64 only) watches the folder
+ * packed by mkdfs (normally `filesystem/`). When a file in it changes,
+ * UNFLoader writes the new contents into free ROM space and sends a
+ * hotload packet over USB. #dfs_hotload_poll receives those packets and
+ * redirects the file, so that every *future* open of it (`fopen`,
+ * #dfs_open, #dfs_rom_addr, #dfs_rom_size, `stat`) returns the new contents.
+ *
+ * Data already loaded into RAM is not touched: the game decides when to
+ * reload it. Typical usage, once per frame from the main loop:
+ *
+ * @code{.c}
+ *   dfs_hotload_poll();
+ *   if (dfs_hotload_is_changed("rom:/hero.sprite")) {
+ *       sprite_free(hero);
+ *       hero = sprite_load("rom:/hero.sprite");
+ *   }
+ *   dfs_hotload_clear_changed();
+ * @endcode
+ *
+ * or, to handle every changed file generically:
+ *
+ * @code{.c}
+ *   dfs_hotload_poll();
+ *   for (int i = 0; i < dfs_hotload_num_changed(); i++)
+ *       my_asset_cache_reload(dfs_hotload_get_changed(i));
+ *   dfs_hotload_clear_changed();
+ * @endcode
+ *
+ * Nothing happens in interrupts: files are only redirected inside
+ * #dfs_hotload_poll (or #dfs_hotload_handle / #dfs_hotload_update), and the
+ * changed list only changes there and in #dfs_hotload_clear_changed.
+ *
+ * Limitations:
+ *  - Only files that already exist in the DFS image can be replaced.
+ *  - Code that stored a ROM address before the change (streaming audio
+ *    with wav64, model64 animations, compressed streaming assets, dlopen'd
+ *    modules) keeps reading the old copy. UNFLoader keeps the previous copy
+ *    valid until the file changes twice more.
+ * @{
+ */
+
+/**
+ * @brief Receive pending hotload packets from USB and apply them.
+ *
+ * Call this from the main loop (not from an interrupt or a timer callback:
+ * it performs PI DMA, which would race with other ROM accesses).
+ * Requires the USB debug channel to be initialized (#debug_init_usblog or
+ * #debug_init with #DEBUG_FEATURE_LOG_USB). It does nothing unless running
+ * on a SummerCart64.
+ *
+ * Other incoming USB packets are discarded, because unread incoming data
+ * blocks USB logging. If your game processes USB commands itself, call
+ * #dfs_hotload_handle from your own loop instead.
+ *
+ * @return Number of file updates applied by this call (0 if none)
+ */
+int dfs_hotload_poll(void);
+
+/**
+ * @brief Handle a hotload packet from a custom USB polling loop
+ *
+ * @param usb_header  The header returned by `usb_poll()`
+ * @return true if the packet was a hotload packet (it has been read
+ *         entirely), false if it was not (nothing has been read)
+ */
+bool dfs_hotload_handle(uint32_t usb_header);
+
+/**
+ * @brief Redirect a file in the DFS image to new contents in ROM.
+ *
+ * This is what #dfs_hotload_poll calls for each packet. It can also be used
+ * directly, e.g. with a custom transport. The file is added to the changed list.
+ *
+ * Not thread-safe with respect to other DFS calls that walk directories
+ * (relative paths, `stat`): call it from the thread that uses DFS.
+ *
+ * @param path     Path of the file in DFS (with or without "rom:/" prefix)
+ * @param romaddr  PI address of the new contents (0x10000000 based)
+ * @param size     Size of the new contents in bytes
+ * @return DFS_ESUCCESS, DFS_ENOFILE if the file is not in the DFS image,
+ *         DFS_EBADFS if DFS is not initialized, DFS_ENOMEM if out of memory
+ */
+int dfs_hotload_update(const char *path, pi_addr_t romaddr, uint32_t size);
+
+/**
+ * @brief Number of files changed since the last #dfs_hotload_clear_changed
+ */
+int dfs_hotload_num_changed(void);
+
+/**
+ * @brief Get a file from the changed list
+ *
+ * Each file appears only once, even if it changed several times.
+ *
+ * @param index  Index between 0 and #dfs_hotload_num_changed - 1
+ * @return Full path of the file, including the "rom:/" prefix (so it can be
+ *         passed straight to fopen or any asset loader), or NULL if index is
+ *         out of range. Valid until #dfs_hotload_clear_changed is called.
+ */
+const char *dfs_hotload_get_changed(int index);
+
+/**
+ * @brief Check whether a file is in the changed list
+ *
+ * @param path  Path of the file (with or without "rom:/" prefix)
+ */
+bool dfs_hotload_is_changed(const char *path);
+
+/**
+ * @brief Empty the changed list, after the game has processed it
+ *
+ * Changes that arrive later (in the next #dfs_hotload_poll) are not lost.
+ */
+void dfs_hotload_clear_changed(void);
+
+/** @} */
 
 __attribute__((deprecated("relative paths support is deprecated; please use only absolute paths when interacting with DragonFS")))
 int dfs_chdir(const char * const path);
